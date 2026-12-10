@@ -299,3 +299,19 @@ dialog h3 { font-size: 23px; margin: 30px 0 20px; border-top: 1px solid var(--bo
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *, *::before, *::after { animation: none !important; transition: none !important; } }
 .detail-actions > .meta { margin: 0; }
 .detail .access-note a { display: inline; margin: 0; font-size: inherit; }
+
+/* Reader: reflowing text mode alongside the scanned pages. */
+.reader-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.reader-modes, .reader-font { display: flex; gap: 3px; padding: 3px; border: 1px solid #283242; border-radius: 8px; background: #111620; }
+.reader-modes button, .reader-font button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 5px; background: transparent; color: #8d9db5; font-size: 12px; font-weight: 550; }
+.reader-font button { min-width: 44px; padding: 0 10px; }
+.reader-modes button[aria-pressed='true'] { background: #8ce6df17; color: var(--accent); }
+.reader-modes button:disabled, .reader-font button:disabled { opacity: .4; cursor: not-allowed; }
+.reader-dialog > .reader-note, .reader-dialog > .reader-loading { margin: 0; text-align: left; font-size: 12px; line-height: 1.6; }
+.reader-loading { flex: 1; display: grid; place-items: center; }
+.reader-text { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 22px clamp(16px, 5vw, 64px); border: 1px solid #354257; border-radius: 8px; background: #0d121b; color: #dfe5ef; font-family: Georgia, 'Times New Roman', serif; line-height: 1.75; overflow-wrap: anywhere; -webkit-overflow-scrolling: touch; }
+.reader-text:focus-visible { outline-offset: -3px; }
+.reader-text p { max-width: 68ch; margin: 0 auto 1em; }
+.reader-text .reader-end { margin: 2em auto 1em; text-align: center; color: var(--muted); font-style: italic; }
+.reader-sentinel { height: 1px; }
+@media (max-width: 740px) { .reader-text { padding: 18px 16px; border-radius: 6px; }.reader-modes button { padding: 0 12px; } }

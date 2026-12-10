@@ -143,6 +143,14 @@ The catalogue starts with the bundled snapshot but is not limited to it.
   book's page (rating, description, similar books) with a "Read this book"
   button. Books still in copyright cannot be shown in full; they get a
   "Borrow on Open Library" link instead.
+- **Text mode.** Scanned pages are hard to read on a phone, so the reader
+  also has a text mode (the default on screens up to 740px wide). The browser
+  streams the scan's recognised text straight from archive.org, cleans it
+  into paragraphs (`frontend/src/lib/bookText.js`) and shows it as it
+  arrives, with adjustable text size and a remembered reading position. Books
+  whose recognised text is unusable (many non-Latin scans, such as Hindi)
+  stay on scanned pages, and so does a download that produces nothing within
+  10 seconds, until its text arrives.
 - **Internet Archive fallback.** Open Library has no linked scan for many
   books, especially non-English ones (Premchand's *Godan*, for example). For
   those the server searches archive.org directly (`books/archive.py`) and

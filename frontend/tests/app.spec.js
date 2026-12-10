@@ -290,3 +290,151 @@ test('Open Library failures are explained and never frame an unexpected address'
   await expect(page.locator('#discoverError')).toContainText('not responding');
   await expect(page.locator('#status')).toHaveText('No books found.');
 });
+
+// ---- Reading on a phone: the reader shows reflowing text instead of page scans ----
+
+const junk = "f€  'V?  - | V-v  ° Jpsgg.\n\nP/  #X  \\m9/  <^v\n\n12\n\n";
+const prose = index => `Paragraph ${index} begins here and the story con- \ntinues across several printed lines , which were \nwrapped where the page ended .`;
+const bookText = junk + Array.from({ length: 400 }, (_, index) => prose(index + 1)).join('\n\n') + '\n\n401\n';
+
+async function mockArchive(page, { text = bookText, name = 'A Different File Name_djvu.txt', listing = 200 } = {}) {
+  const requests = [];
+  await page.route('https://archive.org/**', route => {
+    const url = new URL(route.request().url());
+    requests.push(decodeURIComponent(url.pathname));
+    const cors = { 'access-control-allow-origin': '*' };
+    if (url.pathname === '/metadata/dracula00stok_8/files') return route.fulfill({ status: listing, headers: cors, contentType: 'application/json', body: JSON.stringify({ result: [{ name: 'scan.pdf', format: 'Text PDF' }, { name, format: 'DjVuTXT', size: String(text.length) }] }) });
+    if (url.pathname.startsWith('/download/dracula00stok_8/')) return route.fulfill({ headers: cors, contentType: 'text/plain; charset=utf-8', body: text });
+    return route.fulfill({ contentType: 'text/html', body: '<p>scanned pages</p>' });
+  });
+  return requests;
+}
+
+async function openDraculaOnPhone(page) {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.locator('#search').fill('dracula');
+  await page.locator('#discoverGrid .remote-card .title').first().click();
+  await expect(page.locator('#readerDialog')).toBeVisible();
+}
+
+test('on a phone the reader shows clean, resizable text that fits the screen and remembers the place', async ({ page }) => {
+  const requests = await mockArchive(page);
+  await openDraculaOnPhone(page);
+  const text = page.locator('#readerText');
+  await expect(text.locator('p').first()).toHaveText('Paragraph 1 begins here and the story continues across several printed lines, which were wrapped where the page ended.');
+  await expect(page.locator('#textMode')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#readerFrame')).toHaveCount(0); // the heavy page scans are not loaded
+  // (React's development mode starts effects twice, so compare the distinct requests.)
+  expect([...new Set(requests)]).toEqual(['/metadata/dracula00stok_8/files', '/download/dracula00stok_8/A Different File Name_djvu.txt']);
+  expect(await text.locator('p').count()).toBeLessThan(400); // long books open instantly, a part at a time
+
+  // Nothing is wider than the phone, in the reader or the page behind it.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(await text.evaluate(node => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= innerWidth)).toBe(true);
+  expect(await page.locator('#readerDialog').evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+
+  // Text size is adjustable and remembered.
+  const size = () => text.evaluate(node => parseFloat(getComputedStyle(node).fontSize));
+  const before = await size();
+  await page.locator('#fontLarger').click();
+  expect(await size()).toBeGreaterThan(before);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  // Scrolling brings in the rest of the book, down to the end; scanner noise never appears.
+  for (let step = 0; step < 12 && await text.locator('.reader-end').count() === 0; step++) {
+    await text.evaluate(node => { node.scrollTop = node.scrollHeight; });
+    await page.waitForTimeout(150);
+  }
+  await expect(text.locator('.reader-end')).toBeVisible();
+  await expect(text.locator('p:not(.reader-end)')).toHaveCount(400);
+  await expect(text).not.toContainText('Jpsgg');
+  await expect(text.locator('p:not(.reader-end)').last()).toContainText('Paragraph 400 ');
+
+  // Leave part-way through, come back, and the place and text size are restored.
+  await text.evaluate(node => { node.scrollTop = 5000; });
+  await page.waitForTimeout(500);
+  await page.keyboard.press('Escape');
+  await page.locator('#readBook').click();
+  await expect(text.locator('p').first()).toBeVisible();
+  await expect.poll(() => text.evaluate(node => node.scrollTop)).toBe(5000);
+  expect(await size()).toBeGreaterThan(before);
+
+  // Switching away while the text is still loading must not leave it stuck.
+  await page.keyboard.press('Escape');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('https://archive.org/metadata/**', async route => { await gate; await route.fallback(); });
+  await page.reload();
+  await ready(page);
+  await page.locator('#search').fill('dracula');
+  await page.locator('#discoverGrid [data-book-id="101"] .title').click();
+  await expect(page.locator('#readerLoading')).toBeVisible();
+  await page.locator('#scanMode').click();
+  await expect(page.locator('#readerFrame')).toBeVisible();
+  await page.locator('#textMode').click();
+  release();
+  await expect(text.locator('p').first()).toBeVisible();
+
+  // The scanned pages remain one tap away.
+  await page.locator('#scanMode').click();
+  await expect(page.locator('#readerFrame')).toHaveAttribute('src', 'https://archive.org/embed/dracula00stok_8');
+  await expect(page.locator('#readerText')).toHaveCount(0);
+  await page.locator('#textMode').click();
+  await expect(text.locator('p').first()).toBeVisible();
+});
+
+test('a slow text download shows the scanned pages meanwhile, then offers the text', async ({ page }) => {
+  await page.clock.install();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await mockArchive(page);
+  await page.route('https://archive.org/download/**', async route => { await gate; await route.fallback(); });
+  await openDraculaOnPhone(page);
+  await expect(page.locator('#readerLoading')).toBeVisible();
+  await page.clock.fastForward(9_000);
+  await expect(page.locator('#readerFrame')).toHaveCount(0); // still waiting patiently
+  await page.clock.fastForward(2_000);
+  await expect(page.locator('#readerFrame')).toBeVisible();
+  await expect(page.locator('#readerNote')).toContainText('taking a while');
+  await expect(page.locator('#textMode')).toBeEnabled();
+
+  release(); // the download finally arrives; the reader says so instead of switching under the reader's thumb
+  await expect(page.locator('#readerNote')).toContainText('text version is ready');
+  await expect(page.locator('#readerFrame')).toBeVisible();
+  await page.locator('#textMode').click();
+  await expect(page.locator('#readerText p').first()).toContainText('Paragraph 1 begins');
+  await expect(page.locator('#readerNote')).toHaveCount(0);
+});
+
+test('books without usable text fall back to the scanned pages with an explanation', async ({ page }) => {
+  // OCR gibberish, as produced for scans in scripts the scanner did not recognise.
+  const gibberish = Array.from({ length: 300 }, (_, index) => `$3I$3m53333$$3T#>53I333T!3TH3$5T$$-3I3TT3$33; ${index} $T$$.3$$33I$T5n33$3$l ^ ^ $ 5 n $ <3T$3$ $ {$ 5 1 53 3$$ $`).join('\n\n');
+  await mockArchive(page, { text: gibberish });
+  await openDraculaOnPhone(page);
+  await expect(page.locator('#readerFrame')).toHaveAttribute('src', 'https://archive.org/embed/dracula00stok_8');
+  await expect(page.locator('#readerNote')).toContainText('no clean text version');
+  await expect(page.locator('#textMode')).toBeDisabled();
+  await expect(page.locator('#readerText')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+
+  // The same when the Internet Archive cannot list the book's files.
+  await page.unroute('https://archive.org/**');
+  await mockArchive(page, { listing: 503 });
+  await page.locator('#discoverGrid [data-book-id="101"] .title').click();
+  await expect(page.locator('#readerFrame')).toBeVisible();
+  await expect(page.locator('#readerNote')).toBeVisible();
+});
+
+test('on a large screen the scan opens first and text is fetched only when asked for', async ({ page }) => {
+  const requests = await mockArchive(page);
+  await page.locator('#search').fill('dracula');
+  await page.locator('#discoverGrid .remote-card .title').first().click();
+  await expect(page.locator('#readerFrame')).toBeVisible();
+  await expect(page.locator('#scanMode')).toHaveAttribute('aria-pressed', 'true');
+  expect(requests.filter(path => !path.startsWith('/embed/'))).toEqual([]);
+  await page.locator('#textMode').click();
+  await expect(page.locator('#readerText p').first()).toContainText('Paragraph 1 begins');
+  await expect(page.locator('#readerFrame')).toHaveCount(0);
+});
