@@ -286,3 +286,318 @@ class CacheTests(CatalogueMixin, APITestCase):
         self.assertEqual((unrated.rating_count, unrated.rating_avg), (0, 0.0))
         self.assertEqual(self.client.get("/api/books/", {"search": "tolkien hobbit"}).data["count"], 1)
         self.assertEqual(self.client.get("/api/books/", {"search": "unrated fantasy"}).data["count"], 1)
+
+
+DRACULA = {
+    "key": "/works/OL85892W",
+    "title": "Dracula",
+    "author_key": ["OL31727A", "OL31727A"],
+    "author_name": ["Bram Stoker", "Bram Stoker"],
+    "first_publish_year": 1897,
+    "cover_i": 12216503,
+    "edition_count": 1920,
+    "ebook_access": "public",
+    "ia": ["dracu00stok"],
+    "lending_identifier_s": "dracula00stok_8",
+    "subject": ["Horror tales", "Vampires -- Fiction", "Horror stories", "Gothic fiction", "Epistolary fiction"],
+}
+MODERN = {
+    "key": "/works/OL82563W",
+    "title": "A Modern Novel",
+    "author_key": ["OL1A"],
+    "author_name": ["Someone Living"],
+    "first_publish_year": 1997,
+    "ebook_access": "borrowable",
+    "ia": ["modernnovel0000some"],
+    "subject": ["Fantasy fiction", "Magic", "Schools"],
+}
+
+
+GODAN = {
+    "key": "/works/OL26112603W",
+    "title": "Godan",
+    "author_key": ["OL9A"],
+    "author_name": ["Premchand"],
+    "first_publish_year": 1936,
+    "ebook_access": "no_ebook",
+    "subject": ["Hindi fiction"],
+}
+
+
+class FakeOpenLibrary:
+    """Stands in for the network: answers like openlibrary.org and counts calls."""
+
+    def __init__(self, docs=(DRACULA, MODERN, GODAN), descriptions=None, fail=False):
+        self.docs = list(docs)
+        self.deaths = {"/authors/OL9A": "8 October 1936"}  # Premchand; other authors are unknown
+        self.descriptions = descriptions or {"/works/OL85892W": {"type": "/type/text", "value": " A count leaves his castle. "}}
+        self.fail = fail
+        self.calls = []
+
+    def __call__(self, path, params=None):
+        from .openlibrary import OpenLibraryError
+
+        self.calls.append((path, params))
+        if self.fail:
+            raise OpenLibraryError("down")
+        if path == "/search.json":
+            query = params["q"]
+            docs = [d for d in self.docs if query == f"key:{d['key']}"] if query.startswith("key:") else self.docs[:2]
+            return {"numFound": len(docs), "docs": docs}
+        if path.startswith("/authors/"):
+            return {"death_date": self.deaths.get(path.removesuffix(".json"))}
+        return {"description": self.descriptions.get(path.removesuffix(".json"))}
+
+
+class OpenLibraryTests(CatalogueMixin, APITestCase):
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+
+        self.remote = FakeOpenLibrary()
+        patcher = mock.patch("books.openlibrary._get_json", self.remote)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The Internet Archive search, also faked: a list of results or an exception to raise.
+        self.archive_results, self.archive_queries = [], []
+
+        def archive_search(params):
+            self.archive_queries.append(params["q"])
+            if isinstance(self.archive_results, Exception):
+                raise self.archive_results
+            return self.archive_results
+
+        patcher = mock.patch("books.archive._search", archive_search)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def import_book(self, key="/works/OL85892W"):
+        return self.client.post("/api/books/import/", {"openlibrary_key": key}, format="json")
+
+    def test_discover_returns_previews_and_marks_local_books(self):
+        Book.objects.filter(pk=self.hobbit.pk).update(openlibrary_key="/works/OL82563W")
+        response = self.client.get("/api/books/discover/", {"q": "dracula"})
+        self.assertEqual(response.status_code, 200)
+        preview, local = response.data["results"]
+        self.assertEqual(
+            preview,
+            {
+                "remote": True,
+                "openlibrary_key": "/works/OL85892W",
+                "title": "Dracula",
+                "authors": ["Bram Stoker"],
+                "first_publish_year": 1897,
+                "cover_url": "https://covers.openlibrary.org/b/id/12216503-M.jpg",
+                "ebook_access": "public",
+            },
+        )
+        self.assertFalse(local["remote"])
+        self.assertEqual(local["book"]["id"], self.hobbit.pk)
+        self.assertEqual(Book.objects.count(), 6)  # searching saves nothing
+
+    def test_discover_is_cached_and_validates_input(self):
+        self.client.get("/api/books/discover/", {"q": "Dracula"})
+        self.client.get("/api/books/discover/", {"q": "  dracula "})
+        self.assertEqual(len(self.remote.calls), 1)
+        for params in ({}, {"q": "ab"}, {"q": "dracula", "page": 0}, {"q": "dracula", "page": 11}, {"q": "x" * 201}):
+            self.assertEqual(self.client.get("/api/books/discover/", params).status_code, 400, params)
+
+    def test_discover_reports_open_library_outage(self):
+        self.remote.fail = True
+        response = self.client.get("/api/books/discover/", {"q": "dracula"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Open Library", response.data["detail"])
+
+    def test_import_saves_the_book_once_and_makes_it_searchable(self):
+        self.client.get("/api/books/discover/", {"q": "dracula"})
+        calls_before = len(self.remote.calls)
+        response = self.import_book()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(len(self.remote.calls), calls_before)  # reused the search result
+        self.assertEqual(response.data["title"], "Dracula")
+        self.assertEqual(response.data["authors"], ["Bram Stoker"])
+        self.assertEqual([g["name"] for g in response.data["genres"]], ["Horror"])
+        self.assertEqual(response.data["ebook_access"], "public")
+
+        again = self.import_book()
+        self.assertEqual((again.status_code, again.data["id"]), (200, response.data["id"]))
+        self.assertEqual(Book.objects.filter(openlibrary_key="/works/OL85892W").count(), 1)
+        self.assertEqual(self.titles_for("stoker drac"), ["Dracula"])
+
+    def titles_for(self, search):
+        return [book["title"] for book in self.client.get("/api/books/", {"search": search}).data["results"]]
+
+    def test_import_looks_the_work_up_when_it_was_not_searched_first(self):
+        response = self.import_book("/works/OL82563W")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.remote.calls, [("/search.json", mock_any_params("key:/works/OL82563W"))])
+        self.assertEqual([g["name"] for g in response.data["genres"]], ["Fantasy"])
+
+    def test_import_rejects_bad_keys_and_unknown_works(self):
+        for key in ("", "OL85892W", "/works/OL85892W/../../x", "/books/OL1M", "https://evil.example/works/OL1W", None):
+            self.assertEqual(self.import_book(key).status_code, 400, key)
+        self.assertEqual(self.remote.calls, [])
+        self.assertEqual(self.import_book("/works/OL999W").status_code, 503)
+        self.assertEqual(Book.objects.count(), 6)
+
+    def test_imported_book_can_be_rated_and_recommended(self):
+        book_id = self.import_book().data["id"]
+        self.client.force_authenticate(self.reader)
+        response = self.client.put(f"/api/books/{book_id}/rating/", {"score": 5}, format="json")
+        self.assertEqual(response.data["rating_count"], 1)
+        self.assertEqual(self.client.get(f"/api/books/{book_id}/similar/").status_code, 200)
+
+    def test_details_are_fetched_once_and_expose_a_reader_only_for_public_books(self):
+        book_id = self.import_book().data["id"]
+        self.remote.calls.clear()
+        details = self.client.get(f"/api/books/{book_id}/details/").data
+        self.assertEqual(
+            details,
+            {
+                "id": book_id,
+                "description": "A count leaves his castle.",
+                "ebook_access": "public",
+                "read_url": "https://archive.org/embed/dracula00stok_8",
+                "borrow_url": "",
+                "complete": True,
+            },
+        )
+        self.client.get(f"/api/books/{book_id}/details/")
+        self.assertEqual([path for path, _ in self.remote.calls], ["/works/OL85892W.json"])  # one fetch, then stored
+
+        modern = self.client.get(f"/api/books/{self.import_book('/works/OL82563W').data['id']}/details/").data
+        self.assertEqual((modern["read_url"], modern["description"]), ("", ""))
+        self.assertEqual(modern["borrow_url"], "https://openlibrary.org/works/OL82563W")
+
+    def test_details_survive_an_outage_and_retry_later(self):
+        book_id = self.import_book().data["id"]
+        self.remote.fail = True
+        first = self.client.get(f"/api/books/{book_id}/details/")
+        self.assertEqual((first.status_code, first.data["complete"]), (200, False))
+        self.assertEqual(first.data["read_url"], "https://archive.org/embed/dracula00stok_8")  # known from the import
+        calls = len(self.remote.calls)
+        self.client.get(f"/api/books/{book_id}/details/")
+        self.assertEqual(len(self.remote.calls), calls)  # backs off instead of hammering
+
+        self.remote.fail = False
+        cache.clear()
+        self.assertTrue(self.client.get(f"/api/books/{book_id}/details/").data["complete"])
+
+    def test_archive_copy_is_used_when_open_library_has_none(self):
+        self.archive_results = [
+            {"identifier": "premchand-essays", "title": "Godan and the making of the modern Hindi novel: essays"},
+            {"identifier": "bad id!", "title": "Godan"},
+            {"identifier": "Godan-Hindi", "title": "GODAN - HINDI"},
+            {"identifier": "premchand-godan", "title": "Godan"},
+        ]
+        book_id = self.import_book("/works/OL26112603W").data["id"]
+        details = self.client.get(f"/api/books/{book_id}/details/").data
+        self.assertEqual(details["ebook_access"], "public_archive")
+        self.assertEqual(details["read_url"], "https://archive.org/embed/Godan-Hindi")
+        self.assertEqual((details["borrow_url"], details["complete"]), ("", True))
+        self.assertEqual(
+            self.archive_queries,
+            [
+                "title:(godan) AND creator:(premchand) AND mediatype:texts "
+                "AND -access-restricted-item:true AND -collection:(inlibrary OR printdisabled)"
+            ],
+        )
+        self.assertEqual(self.client.get(f"/api/books/{book_id}/").data["ebook_access"], "public_archive")
+        self.client.get(f"/api/books/{book_id}/details/")
+        self.assertEqual(len(self.archive_queries), 1)  # stored, not searched again
+
+    def test_archive_is_not_searched_for_books_that_may_be_in_copyright(self):
+        self.archive_results = [{"identifier": "pirated-scan", "title": "A Modern Novel"}]
+        modern_id = self.import_book("/works/OL82563W").data["id"]  # author's death unknown
+        details = self.client.get(f"/api/books/{modern_id}/details/").data
+        self.assertEqual((details["ebook_access"], details["read_url"]), ("borrowable", ""))
+
+        self.remote.deaths["/authors/OL9A"] = "2001"  # died too recently
+        godan_id = self.import_book("/works/OL26112603W").data["id"]
+        self.assertEqual(self.client.get(f"/api/books/{godan_id}/details/").data["read_url"], "")
+        self.assertEqual(self.archive_queries, [])
+
+    def test_archive_without_a_matching_scan_leaves_the_book_unreadable(self):
+        self.archive_results = [{"identifier": "other", "title": "Collected stories of village life in north India"}]
+        book_id = self.import_book("/works/OL26112603W").data["id"]
+        details = self.client.get(f"/api/books/{book_id}/details/").data
+        self.assertEqual((details["ebook_access"], details["read_url"], details["complete"]), ("no_ebook", "", True))
+
+    def test_archive_outage_is_retried_later(self):
+        from .openlibrary import OpenLibraryError
+
+        self.remote.descriptions["/works/OL26112603W"] = "A farmer longs for a cow."
+        self.archive_results = OpenLibraryError("down")
+        book_id = self.import_book("/works/OL26112603W").data["id"]
+        details = self.client.get(f"/api/books/{book_id}/details/").data
+        self.assertEqual((details["complete"], details["description"]), (False, "A farmer longs for a cow."))
+
+        self.archive_results = [{"identifier": "Godan-Hindi", "title": "GODAN - HINDI"}]
+        cache.clear()
+        details = self.client.get(f"/api/books/{book_id}/details/").data
+        self.assertEqual((details["complete"], details["read_url"]), (True, "https://archive.org/embed/Godan-Hindi"))
+
+    def test_archive_title_matching(self):
+        from .archive import find_readable_copy, is_same_book
+
+        self.assertTrue(is_same_book("GODAN - HINDI", "Godan", "Premchand"))
+        self.assertTrue(is_same_book("Godan By Premchand", "Godan", "Premchand"))
+        self.assertTrue(is_same_book("The Gift of a Cow: Godan", "Godan", "Premchand"))
+        self.assertFalse(is_same_book("Rangbhumi", "Godan", "Premchand"))
+        self.assertFalse(is_same_book("Godan, Gaban, Nirmala and Karmabhumi: four novels", "Godan", "Premchand"))
+        self.assertFalse(is_same_book("War", "War and Peace", "Leo Tolstoy"))
+        self.assertFalse(is_same_book("anything", "", "Premchand"))
+        self.assertEqual(find_readable_copy("Godan", ""), "")  # never matched on title alone
+        self.assertEqual(find_readable_copy("The", "Premchand"), "")
+        self.assertEqual(self.archive_queries, [])
+
+    def test_details_for_a_book_without_an_open_library_key(self):
+        details = self.client.get(f"/api/books/{self.hobbit.pk}/details/").data
+        self.assertEqual((details["complete"], details["read_url"], details["description"]), (True, "", ""))
+        self.assertEqual(self.remote.calls, [])
+
+    def test_untrusted_open_library_data_is_bounded(self):
+        from .openlibrary import normalise, reader_url
+
+        self.assertIsNone(normalise({"key": "/works/OL1W"}))
+        self.assertIsNone(normalise({"key": "javascript:alert(1)", "title": "x"}))
+        self.assertIsNone(normalise("not a dict"))
+        doc = normalise(
+            {
+                "key": "/works/OL1W",
+                "title": "t" * 900,
+                "author_key": [f"OL{i}A" for i in range(30)],
+                "author_name": [f"Author {i}" for i in range(30)],
+                "first_publish_year": "1999",
+                "cover_i": "12",
+                "edition_count": -4,
+                "ebook_access": "<script>",
+                "ia": ['x" onload="alert(1)'],
+                "subject": [None, 7, "Detective and mystery stories", "Science fiction"],
+            }
+        )
+        self.assertEqual((len(doc["title"]), len(doc["authors"])), (500, 5))
+        self.assertEqual((doc["year"], doc["cover_id"], doc["edition_count"]), (None, None, 0))
+        self.assertEqual((doc["ebook_access"], doc["archive_id"]), ("no_ebook", ""))
+        self.assertCountEqual(doc["genres"], ["Mystery", "Science Fiction"])
+        self.assertEqual(reader_url("../../evil"), "")
+
+    def test_descriptions_are_shown_as_plain_text(self):
+        from .openlibrary import description
+
+        self.remote.descriptions["/works/OL85892W"] = (
+            "Aboard *HMS Beagle*, a **bold** claim ([source][1]) and a [link](https://example.com/x).\r\n\r\n\r\n\r\n"
+            "Second paragraph with 2 * 3 * 4 left alone.\n\n[1]: https://en.wikipedia.org/wiki/X"
+        )
+        self.assertEqual(
+            description("/works/OL85892W"),
+            "Aboard HMS Beagle, a bold claim (source) and a link.\n\nSecond paragraph with 2 * 3 * 4 left alone.",
+        )
+
+
+def mock_any_params(query):
+    class Params(dict):
+        def __eq__(self, other):
+            return isinstance(other, dict) and other.get("q") == query
+
+    return Params()

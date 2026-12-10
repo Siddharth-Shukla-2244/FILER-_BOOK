@@ -22,7 +22,7 @@ export default function Header({ view, onView, search, onSearch, onSignIn }) {
     finally { setSession(null, null); setSigningOut(false); }
   }
   return <header className="topbar"><div className="header-inner">
-    <a className="brand" href="/" aria-label="Filer home"><Icon name="book" />filer<span className="brand-dot">.</span></a>
+    <a className="brand" href="/" aria-label="Filer home"><span className="brand-mark"><Icon name="book" /></span>filer<span className="brand-dot">.</span></a>
     <nav className="tabs" aria-label="Main navigation">{[['browse', 'Discover'], ['foryou', 'For you'], ['ratings', 'My ratings']].map(([key, label]) =>
       <button key={key} type="button" data-view={key} aria-current={view === key ? 'page' : undefined} onClick={() => onView(key)}>{label}{key === 'foryou' && <span className="nav-spark" aria-hidden="true"> ✧</span>}</button>)}
     </nav>

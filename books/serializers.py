@@ -29,11 +29,35 @@ class BookSerializer(serializers.ModelSerializer):
             "rating_avg",
             "rating_count",
             "user_rating",
+            "ebook_access",
         ]
 
     def get_user_rating(self, book):
         """The requesting user's score, from the ``user_ratings`` context map."""
         return self.context.get("user_ratings", {}).get(book.pk)
+
+
+class BookDetailsSerializer(serializers.ModelSerializer):
+    """The parts of a book that are fetched from Open Library on first open."""
+
+    read_url = serializers.CharField(read_only=True)
+    borrow_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Book
+        fields = ["id", "description", "ebook_access", "read_url", "borrow_url"]
+
+    def get_borrow_url(self, book):
+        return book.link if book.ebook_access == "borrowable" and not book.read_url else ""
+
+
+class DiscoverQuerySerializer(serializers.Serializer):
+    q = serializers.CharField(min_length=3, max_length=200)
+    page = serializers.IntegerField(min_value=1, max_value=10, default=1)
+
+
+class ImportSerializer(serializers.Serializer):
+    openlibrary_key = serializers.RegexField(r"^/works/OL\d{1,12}W$")
 
 
 class RecommendationSerializer(serializers.Serializer):
