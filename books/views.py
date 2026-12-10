@@ -8,12 +8,15 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import recommender
+from . import catalogue, openlibrary, recommender
 from .models import Book, Genre, Rating
 from .search import search_books
 from .serializers import (
+    BookDetailsSerializer,
     BookSerializer,
+    DiscoverQuerySerializer,
     GenreSerializer,
+    ImportSerializer,
     RatingInputSerializer,
     RatingSerializer,
     RecommendationSerializer,
@@ -51,9 +54,10 @@ class BookViewSet(viewsets.ReadOnlyModelViewSet):
     """
 
     serializer_class = BookSerializer
+    throttle_scope = None  # set per action for the endpoints that call Open Library
 
     def get_queryset(self):
-        if self.action in ("rating", "similar"):
+        if self.action in ("rating", "similar", "details"):
             return Book.objects.all()  # only the row itself is needed
         if self.action != "list":
             return Book.objects.prefetch_related("authors", "genres")
@@ -86,6 +90,85 @@ class BookViewSet(viewsets.ReadOnlyModelViewSet):
         book = self.get_object()
         self._user_ratings = user_ratings_for(request.user, [book.pk])
         return Response(self.get_serializer(book).data)
+
+    @action(detail=False, permission_classes=[AllowAny], throttle_scope="openlibrary")
+    def discover(self, request):
+        """Search every book on Open Library: ``?q=<3+ characters>&page=1``.
+
+        Books already in the catalogue come back in full (``"remote": false``).
+        The rest are previews (``"remote": true``) that become catalogue books
+        when POSTed to ``/api/books/import/``.
+        """
+        query = DiscoverQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        try:
+            total, docs = openlibrary.search(query.validated_data["q"], page=query.validated_data["page"])
+        except openlibrary.OpenLibraryError:
+            return Response(
+                {"detail": "Open Library is not responding right now. Please try again in a moment."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        local = {
+            book.openlibrary_key: book
+            for book in Book.objects.filter(openlibrary_key__in=[doc["key"] for doc in docs]).prefetch_related(
+                "authors", "genres"
+            )
+        }
+        self._user_ratings = user_ratings_for(request.user, [book.pk for book in local.values()])
+        results = []
+        for doc in docs:
+            if doc["key"] in local:
+                results.append({"remote": False, "book": self.get_serializer(local[doc["key"]]).data})
+            else:
+                results.append(
+                    {
+                        "remote": True,
+                        "openlibrary_key": doc["key"],
+                        "title": doc["title"],
+                        "authors": [author["name"] for author in doc["authors"]],
+                        "first_publish_year": doc["year"],
+                        "cover_url": openlibrary.cover_url(doc["cover_id"]),
+                        "ebook_access": doc["ebook_access"],
+                    }
+                )
+        page = query.validated_data["page"]
+        has_more = page < DiscoverQuerySerializer().fields["page"].max_value and total > page * 24
+        return Response({"count": total, "page": page, "has_more": has_more, "results": results})
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="import",
+        permission_classes=[AllowAny],
+        throttle_scope="openlibrary_import",
+    )
+    def import_book(self, request):
+        """Save an Open Library work to the catalogue: ``{"openlibrary_key": "/works/OL…W"}``.
+
+        Only the key comes from the client; the book's data is read from Open
+        Library by the server. Idempotent: an existing book is returned as is.
+        """
+        data = ImportSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        try:
+            book, created = catalogue.import_work(data.validated_data["openlibrary_key"])
+        except openlibrary.OpenLibraryError:
+            return Response(
+                {"detail": "This book could not be loaded from Open Library. Please try again in a moment."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        self._user_ratings = user_ratings_for(request.user, [book.pk])
+        return Response(
+            self.get_serializer(book).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        )
+
+    @action(detail=True, permission_classes=[AllowAny], throttle_scope="openlibrary")
+    def details(self, request, pk=None):
+        """Description and how the book can be read, fetched from Open Library on first use."""
+        book = self.get_object()
+        complete = catalogue.ensure_details(book)
+        return Response({**BookDetailsSerializer(book).data, "complete": complete})
 
     @action(detail=True, permission_classes=[AllowAny])
     def similar(self, request, pk=None):

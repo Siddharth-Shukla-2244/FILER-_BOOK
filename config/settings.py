@@ -147,7 +147,13 @@ REST_FRAMEWORK = {
     + (["rest_framework.renderers.BrowsableAPIRenderer"] if DEBUG else []),
     "DEFAULT_PAGINATION_CLASS": "books.pagination.BookPagination",
     "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.ScopedRateThrottle"],
-    "DEFAULT_THROTTLE_RATES": {"auth": os.environ.get("AUTH_THROTTLE_RATE", "30/min")},
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": os.environ.get("AUTH_THROTTLE_RATE", "30/min"),
+        # Endpoints that call Open Library on the visitor's behalf.
+        "openlibrary": os.environ.get("OPENLIBRARY_THROTTLE_RATE", "90/min"),
+        # Saving a new book writes to the database and needs no login, so it is tighter.
+        "openlibrary_import": os.environ.get("OPENLIBRARY_IMPORT_THROTTLE_RATE", "20/min"),
+    },
 }
 
 if not DEBUG:

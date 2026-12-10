@@ -12,7 +12,7 @@ export function Cover({ book }) {
   const src = safeUrl(book.cover_url);
   const [loadedSrc, setLoadedSrc] = useState(null);
   const [failedSrc, setFailedSrc] = useState(null);
-  const colours = ['#465a48', '#7b594d', '#4f6270', '#6c4e59', '#7c704c'];
+  const colours = ['#234d51', '#4c3666', '#2d4565', '#623d54', '#575135'];
   return <span className={`cover-art${loadedSrc === src ? ' loaded' : ''}`}>
     <span className="fallback" aria-hidden="true" style={{ backgroundColor: colours[Number(book.id) % colours.length] }}>
       <span className="fallback-edition">THE FILER LIBRARY</span>
@@ -48,11 +48,12 @@ export function Stars({ book, onRate, busy }) {
 
 export default function BookCard({ book, reason, onOpen, onRate, busy }) {
   return <article className="card" data-book-id={book.id}>
-    <button className="cover" type="button" aria-label={`Details for ${book.title}`} onClick={() => onOpen(book.id)}><Cover book={book} /></button>
+    <button className="cover" type="button" aria-label={`Details for ${book.title}`} onClick={() => onOpen(book.id)}><Cover book={book} /><span className="cover-open" aria-hidden="true">↗</span></button>
     <div className="body">
       <button className="title" type="button" title={book.title} onClick={() => onOpen(book.id)}>{book.title}</button>
       <span className="meta">{book.authors.join(', ') || 'Unknown author'}</span>
       <span className="meta book-category">{[book.genres[0]?.name, book.first_publish_year].filter(Boolean).join(' · ')}</span>
+      {book.ebook_access?.startsWith('public') && <span className="badge">Free to read</span>}
       {reason && <span className="reason">{reason}</span>}
       <div className="rating-row"><span className="meta rating-summary">{ratingSummary(book)}</span>
         <div className="rating-input"><span className="rating-label">Your rating</span><Stars book={book} onRate={onRate} busy={busy} /></div>

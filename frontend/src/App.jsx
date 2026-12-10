@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from './hooks/useAuth.jsx';
 import useCatalogue from './hooks/useCatalogue.js';
+import useDiscover from './hooks/useDiscover.js';
 import Header from './components/Header.jsx';
 import Hero from './components/Hero.jsx';
 import Icon from './components/Icon.jsx';
 import BookCard from './components/BookCard.jsx';
 import BookDialog from './components/BookDialog.jsx';
 import AuthDialog from './components/AuthDialog.jsx';
+import RemoteCard from './components/RemoteCard.jsx';
+import ReaderDialog from './components/ReaderDialog.jsx';
 
 const headings = {
-  browse: ['THE BOOKSHELF', 'Find your next great read.', 'Old favourites, new perspectives, and everything in between.'],
-  foryou: ['A LITTLE MORE YOU', 'Your next favourite awaits.', 'Discover more of what moves you, one good book at a time.'],
-  ratings: ['YOUR READING STORY', 'The books that left a mark.', 'Your ratings help the next great story find its way to you.'],
+  browse: ['01 / EXPLORE THE COLLECTION', 'Follow your curiosity.', 'Timeless stories. Unexpected discoveries. Your next obsession.'],
+  foryou: ['02 / YOUR PERSONAL ORBIT', 'A little more your universe.', 'Discover more of what moves you, one good book at a time.'],
+  ratings: ['03 / YOUR READING STORY', 'Stories that stayed with you.', 'Your ratings help the next great story find its way to you.'],
 };
 
 export default function App() {
@@ -38,6 +41,11 @@ export default function App() {
     return next;
   }), []);
   const catalogue = useCatalogue({ view, search, genre, ordering, revision, mergeBooks });
+  // Beyond our own shelves: the same search across every book on Open Library.
+  const discover = useDiscover({ query: search, enabled: view === 'browse' && !genre, mergeBooks });
+  const [importing, setImporting] = useState(null);
+  const [importError, setImportError] = useState('');
+  const [reading, setReading] = useState(null);
   const currentView = useRef(view);
   currentView.current = view;
 
@@ -68,6 +76,20 @@ export default function App() {
     selectView('foryou');
     requestAnimationFrame(() => collectionRef.current?.scrollIntoView({ block: 'start' }));
   }
+  async function openRemote(item) {
+    if (importing) return;
+    setImporting(item.openlibrary_key);
+    setImportError('');
+    try {
+      // The server saves the book to the catalogue; from here on it is a normal book.
+      const book = await request('/api/books/import/', { method: 'POST', body: { openlibrary_key: item.openlibrary_key } });
+      mergeBooks([book]);
+      discover.markSaved(item.openlibrary_key, book.id);
+      setSelectedId(book.id);
+    } catch (error) {
+      setImportError(`Could not open “${item.title}”: ${error.message}`);
+    } finally { setImporting(null); }
+  }
   async function rate(book, score) {
     if (!user) { setAuthMessage('Sign in to rate books and get recommendations.'); return; }
     if (ratingRequests.current.has(book.id)) return;
@@ -85,6 +107,8 @@ export default function App() {
     }
   }
   const browse = view === 'browse';
+  const shown = new Set(catalogue.items.map(item => item.id));
+  const discovered = discover.items.filter(item => item.remote || (books[item.id] && !shown.has(item.id)));
   const filtered = Boolean(search || genre);
   const [eyebrow, title, description] = headings[view];
   const genreName = genres.find(item => item.slug === genre)?.name;
@@ -94,7 +118,8 @@ export default function App() {
     if (catalogue.error) { emptyText = `Could not load books: ${catalogue.error}`; emptyLabel = 'Try again'; emptyAction = () => setRevision(value => value + 1); }
     else if (view === 'ratings' && !user) { emptyText = 'Sign in to see the books you have rated.'; emptyLabel = 'Sign in to your bookshelf'; emptyAction = () => setAuthMessage(''); }
     else if (!catalogue.items.length) {
-      emptyText = view === 'ratings' ? 'You have not rated any books yet.' : view === 'foryou' ? 'Nothing to recommend yet.' : 'No books found.';
+      emptyText = view === 'ratings' ? 'You have not rated any books yet.' : view === 'foryou' ? 'Nothing to recommend yet.'
+        : discovered.length ? 'Not on our shelves yet, but Open Library has it. See the results below.' : 'No books found.';
       if (filtered || view !== 'browse') { emptyLabel = view === 'ratings' ? 'Find a book to rate' : 'Explore all books'; emptyAction = resetFilters; }
     }
   }
@@ -105,8 +130,8 @@ export default function App() {
     <main>
       <Hero hidden={!browse || filtered} books={catalogue.featured.map(id => books[id]).filter(Boolean)} onOpen={setSelectedId} onRecommend={recommend} />
       <section className="discovery-note" aria-label="About Filer">
-        <p><Icon name="book" /> A home for curious readers</p><span className="note-divider" aria-hidden="true" />
-        <p>Explore something new. Rate what you love. Find more of your kind.</p>
+        <p><Icon name="book" /> Built for curious minds</p><span className="note-divider" aria-hidden="true" />
+        <p>Discover. Connect. Read beyond the ordinary.</p>
         <button type="button" id="howItWorks" className="text-button" onClick={recommend}>Make it personal <span aria-hidden="true">↗</span></button>
       </section>
       <section ref={collectionRef} id="collection" className="collection" aria-labelledby="collectionTitle" tabIndex={-1}>
@@ -129,11 +154,26 @@ export default function App() {
         </div>
         <div className="empty-state" id="emptyState" hidden={!emptyText}><Icon name="book" /><p className="status" id="status" role="status" hidden={!emptyText}>{emptyText}</p><button type="button" className="ghost" id="emptyAction" hidden={!emptyLabel} onClick={emptyAction}>{emptyLabel}</button></div>
         <button className="more" id="more" type="button" hidden={!catalogue.next || catalogue.loading} disabled={catalogue.loadingMore} onClick={catalogue.loadMore}>{catalogue.loadingMore ? 'Finding more books…' : 'Discover more books'} <span aria-hidden="true">↓</span></button>
+        {discover.wanted && <section className="discover" id="discover" aria-labelledby="discoverTitle" aria-busy={discover.loading}>
+          <div className="discover-heading"><div><p className="eyebrow">BEYOND OUR SHELVES</p><h3 id="discoverTitle">More from Open Library</h3></div>
+            <p className="meta">Millions of books. Open one to add it to Filer, then rate it or read it.</p></div>
+          {importError && <p className="error" id="importError" role="alert">{importError}</p>}
+          {discover.loading && <p className="meta" role="status">Searching Open Library…</p>}
+          {discover.error && <p className="meta" id="discoverError" role="status">Open Library could not be searched: {discover.error}</p>}
+          {!discover.loading && !discover.error && !discovered.length && <p className="meta" id="discoverEmpty">Nothing more found on Open Library.</p>}
+          <div className={`grid${layout === 'list' ? ' list-view' : ''}`} id="discoverGrid" aria-label="Books from Open Library">
+            {discovered.map(item => item.remote
+              ? <RemoteCard key={item.openlibrary_key} item={item} onOpen={openRemote} busy={importing === item.openlibrary_key} />
+              : <BookCard key={item.id} book={books[item.id]} onOpen={setSelectedId} onRate={rate} busy={pendingRatings.has(item.id)} />)}
+          </div>
+          <button className="more" id="discoverMore" type="button" hidden={!discover.hasMore || discover.loading} disabled={discover.loadingMore} onClick={discover.loadMore}>{discover.loadingMore ? 'Searching…' : 'More from Open Library'} <span aria-hidden="true">↓</span></button>
+        </section>}
       </section>
-      <aside className="personal-banner"><span className="banner-icon" aria-hidden="true">✧</span><div><h2>Good taste deserves good recommendations.</h2><p>Rate the books you’ve read. We’ll help you find the ones you’ll love.</p></div><button type="button" className="primary" id="personalize" onClick={recommend}>Discover your picks <Icon name="arrow" /></button></aside>
+      <aside className="personal-banner"><span className="banner-icon" aria-hidden="true"><Icon name="spark" /></span><div><p className="eyebrow">YOUR TASTE. YOUR UNIVERSE.</p><h2>Great stories find their people.</h2><p>Rate what you love. Discover what comes next.</p></div><button type="button" className="primary" id="personalize" onClick={recommend}>Discover your picks <Icon name="arrow" /></button></aside>
     </main>
     <footer className="footer"><a href="/" className="brand">filer<span className="brand-dot">.</span></a><p>A little less scrolling. A little more reading.</p><a href="https://openlibrary.org/" target="_blank" rel="noopener noreferrer">Books from Open Library <span aria-hidden="true">↗</span></a></footer>
-    {selectedId !== null && books[selectedId] && <BookDialog book={books[selectedId]} books={books} mergeBooks={mergeBooks} onOpen={setSelectedId} onRate={rate} pendingRatings={pendingRatings} onClose={() => setSelectedId(null)} />}
-    {authMessage !== null && <AuthDialog message={authMessage} onClose={() => setAuthMessage(null)} onSuccess={() => { setAuthMessage(null); setSelectedId(null); }} />}
+    {selectedId !== null && books[selectedId] && <BookDialog book={books[selectedId]} books={books} mergeBooks={mergeBooks} onOpen={setSelectedId} onRate={rate} onRead={(book, url) => setReading({ id: book.id, url })} pendingRatings={pendingRatings} onClose={() => setSelectedId(null)} />}
+    {reading && books[reading.id] && <ReaderDialog book={books[reading.id]} url={reading.url} onClose={() => setReading(null)} />}
+    {authMessage !== null && <AuthDialog message={authMessage} onClose={() => setAuthMessage(null)} onSuccess={() => { setAuthMessage(null); setSelectedId(null); setReading(null); }} />}
   </>;
 }

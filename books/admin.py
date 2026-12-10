@@ -19,10 +19,10 @@ class AuthorAdmin(admin.ModelAdmin):
 @admin.register(Book)
 class BookAdmin(admin.ModelAdmin):
     list_display = ["title", "first_publish_year", "rating_avg", "rating_count", "edition_count"]
-    list_filter = ["genres"]
+    list_filter = ["ebook_access", "genres"]
     search_fields = ["title", "authors__name"]
     autocomplete_fields = ["authors", "genres"]
-    readonly_fields = ["rating_avg", "rating_count", "created_at"]
+    readonly_fields = ["rating_avg", "rating_count", "details_fetched_at", "created_at"]
 
     def save_related(self, request, form, formsets, change):
         super().save_related(request, form, formsets, change)

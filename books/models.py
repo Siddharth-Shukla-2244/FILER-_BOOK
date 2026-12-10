@@ -40,6 +40,25 @@ class Book(models.Model):
     # Number of known editions: a rating-independent popularity signal.
     edition_count = models.PositiveIntegerField(default=0)
 
+    # Filled in from Open Library the first time the book is opened
+    # (see books.catalogue.ensure_details).
+    description = models.TextField(blank=True)
+    # "public" means the full book is free to read; "" means not checked yet.
+    ebook_access = models.CharField(
+        max_length=16,
+        blank=True,
+        choices=[
+            ("public", "Free to read"),
+            # Open Library has no copy, but an open scan was found on the Internet Archive.
+            ("public_archive", "Free to read (Internet Archive)"),
+            ("borrowable", "Borrowable"),
+            ("printdisabled", "Print-disabled access only"),
+            ("no_ebook", "No ebook"),
+        ],
+    )
+    archive_id = models.CharField(max_length=100, blank=True)  # Internet Archive scan identifier
+    details_fetched_at = models.DateTimeField(null=True, blank=True, editable=False)
+
     # Denormalised from Rating (kept in sync by books.signals) so lists can be
     # sorted by rating without aggregating on every request.
     rating_count = models.PositiveIntegerField(default=0)
@@ -59,6 +78,13 @@ class Book(models.Model):
 
     def __str__(self):
         return self.title
+
+    @property
+    def read_url(self):
+        """Embeddable reader URL, only for books that are free to read in full."""
+        from .openlibrary import reader_url
+
+        return reader_url(self.archive_id) if self.ebook_access in ("public", "public_archive") else ""
 
     def refresh_search_vector(self):
         """Rebuild the full-text document. Call after title/authors/genres change."""
