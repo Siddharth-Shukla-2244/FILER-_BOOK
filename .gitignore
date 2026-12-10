@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+staticfiles/
+
+# React dependencies, generated bundles, and browser test artifacts
+frontend/node_modules/
+static/frontend/
+frontend/playwright-report/
+frontend/test-results/
